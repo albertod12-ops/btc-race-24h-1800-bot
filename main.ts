@@ -14,7 +14,9 @@
 //     disaster stop -1.5% below entry; regime exit only on a strong downtrend
 //   - at most 2 entries per window; a re-entry needs a 1.5x deeper dip
 //   - end-of-window unwind in the last 4 scored bars; guardrail fallback buys $2
-//     at bar 1430 and sells it at 1432 if nothing ever filled (min 1 trade)
+//     from bar 1430 (retrying to 1437) and sells it the next bar if nothing
+//     ever filled (min 1 trade); the time index is the harness batch seq, so
+//     up to 28 missing minutes cannot stall the guardrail or the unwind
 // Deterministic: no clock, no randomness, no environment, no files, stdlib only.
 // All indicator math is float; all money is bigint (USDC raw, 1e6 per USDC;
 // prices are ints at price_scale 5, quantities raw at qty_scale 8).
@@ -68,15 +70,20 @@ let entryQty = 0n;
 let peak: number | null = null;
 let tpDone = false;
 let tranche2Done = false;
-let pending: { kind: Side; remaining: bigint } | null = null;
+let pending: { kind: Side; remaining: bigint; id: string } | null = null;
 let coolUntil = -1;
 let entries = 0;
 let fills = 0;
-let guardDone = false;
+let guardActive = false;
+let guardSold = false;
 let unwound = false;
 let warmupBars = 0;
-let scoredBars = 0;
 let nextClient = 1;
+// client_ids whose fill confirms a state change (never set on send: a rejected
+// order must not burn an entry, a tranche, or a take-profit)
+let entryOrderId: string | null = null;
+let tranche2OrderId: string | null = null;
+let tpOrderId: string | null = null;
 
 function clientId(): string {
   return `o${nextClient++}`;
@@ -106,11 +113,16 @@ function twapK(notionalUsd: number, depthUsd: number): number {
 function slipFor(sliceNotionalRaw: bigint, depthUsd: number): number {
   const sliceUsd = Number(sliceNotionalRaw) / 1e6;
   const imp = depthUsd > 0 ? Math.trunc((sliceUsd / depthUsd) * 10000) : 0;
-  return imp + 2 + SLIP_PAD_BPS;
+  // max_slippage_bps must stay in [0, 10000]: a thin pool must never turn an
+  // order into a protocol violation (OrderError -> failed run, unranked)
+  return Math.min(10000, Math.max(0, imp + 2 + SLIP_PAD_BPS));
 }
 
-function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigint, qty: bigint): OrderOut[] {
-  const i = scoredBars - 1;
+function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigint, qty: bigint, seq: number): OrderOut[] {
+  // time index is the harness batch seq, NOT the count of bars seen: up to 28
+  // minutes of a window may have no bar, and the guardrail/unwind must still
+  // fire on wall-clock minutes 1430/1435 of the window
+  const i = seq - warmupBars;
   const orders: OrderOut[] = [];
   if (bar === null) return orders;
   const c = Number(bar.c) / PRICE_SCALE;
@@ -121,8 +133,9 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
     if (pending.kind === 'buy' && cash > 0n) {
       const sliceN = pending.remaining < cash ? pending.remaining : cash;
       if (sliceN >= MIN_SLICE) {
-        orders.push({ side: 'buy', client_id: clientId(), symbol: SYMBOL, notional_quote_units: sliceN.toString(), max_slippage_bps: slipFor(sliceN, depthUsd) });
-        pending = pending.remaining - sliceN > 0n ? { kind: 'buy', remaining: pending.remaining - sliceN } : null;
+        const id = clientId();
+        orders.push({ side: 'buy', client_id: id, symbol: SYMBOL, notional_quote_units: sliceN.toString(), max_slippage_bps: slipFor(sliceN, depthUsd) });
+        pending = pending.remaining - sliceN > 0n ? { kind: 'buy', remaining: pending.remaining - sliceN, id } : null;
         return orders;
       }
       pending = null;
@@ -130,8 +143,9 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
       const sliceQ = pending.remaining < qty ? pending.remaining : qty;
       if (sliceQ > 0n) {
         const gvRaw = (sliceQ * bar.c) / BigInt(QTY_SCALE_DIV);
-        orders.push({ side: 'sell', client_id: clientId(), symbol: SYMBOL, qty: sliceQ.toString(), max_slippage_bps: slipFor(gvRaw, depthUsd) });
-        pending = pending.remaining - sliceQ > 0n ? { kind: 'sell', remaining: pending.remaining - sliceQ } : null;
+        const id = clientId();
+        orders.push({ side: 'sell', client_id: id, symbol: SYMBOL, qty: sliceQ.toString(), max_slippage_bps: slipFor(gvRaw, depthUsd) });
+        pending = pending.remaining - sliceQ > 0n ? { kind: 'sell', remaining: pending.remaining - sliceQ, id } : null;
         return orders;
       }
       pending = null;
@@ -146,19 +160,22 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
     const sliceQ = qty / 4n;
     if (sliceQ > 0n) {
       const gvRaw = (sliceQ * bar.c) / BigInt(QTY_SCALE_DIV);
-      orders.push({ side: 'sell', client_id: clientId(), symbol: SYMBOL, qty: sliceQ.toString(), max_slippage_bps: slipFor(gvRaw, depthUsd) });
-      pending = qty - sliceQ > 0n ? { kind: 'sell', remaining: qty - sliceQ } : null;
+      const id = clientId();
+      orders.push({ side: 'sell', client_id: id, symbol: SYMBOL, qty: sliceQ.toString(), max_slippage_bps: slipFor(gvRaw, depthUsd) });
+      pending = qty - sliceQ > 0n ? { kind: 'sell', remaining: qty - sliceQ, id } : null;
     }
     return orders;
   }
 
-  // guardrail fallback: never finish with zero trades
-  if (i >= 1430 && fills === 0 && !guardDone) {
-    guardDone = true;
+  // guardrail fallback: never finish with zero trades. Retry every bar up to
+  // 1437 (a fill can still be sold the next bar); never lock after one reject.
+  if (i >= 1430 && i <= 1437 && fills === 0 && qty === 0n) {
+    guardActive = true;
     orders.push({ side: 'buy', client_id: clientId(), symbol: SYMBOL, notional_quote_units: GUARD_BUY.toString(), max_slippage_bps: 500 });
     return orders;
   }
-  if (i >= 1432 && guardDone && qty > 0n && fills >= 1) {
+  if (guardActive && guardSold === false && qty > 0n && i >= 1431 && i <= 1438) {
+    guardSold = true;
     orders.push({ side: 'sell', client_id: clientId(), symbol: SYMBOL, qty: qty.toString(), max_slippage_bps: 500 });
     return orders;
   }
@@ -175,27 +192,29 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
   if (qty > 0n && entryAvg !== null) {
     const gain = c / entryAvg - 1;
     // confirmation tranche: add the rest once the first tranche proves itself
-    if (tranche2Done === false && gain >= TRANCHE_GAIN && cash >= MIN_SLICE && uptrend) {
-      tranche2Done = true;
+    if (tranche2Done === false && tranche2OrderId === null && gain >= TRANCHE_GAIN && cash >= MIN_SLICE && uptrend) {
       const notional = cash;
       const k = twapK(Number(notional) / 1e6, depthUsd);
       const sliceN = notional / BigInt(k);
       if (sliceN >= MIN_SLICE) {
-        orders.push({ side: 'buy', client_id: clientId(), symbol: SYMBOL, notional_quote_units: sliceN.toString(), max_slippage_bps: slipFor(sliceN, depthUsd) });
-        pending = notional - sliceN > 0n ? { kind: 'buy', remaining: notional - sliceN } : null;
+        const id = clientId();
+        tranche2OrderId = id;
+        orders.push({ side: 'buy', client_id: id, symbol: SYMBOL, notional_quote_units: sliceN.toString(), max_slippage_bps: slipFor(sliceN, depthUsd) });
+        pending = notional - sliceN > 0n ? { kind: 'buy', remaining: notional - sliceN, id } : null;
         return orders;
       }
     }
     // partial take-profit
     const tpPct = clip(K_TP * sig * Math.sqrt(240), TP_FLOOR, TP_CAP);
-    if (tpDone === false && gain >= tpPct) {
-      tpDone = true;
+    if (tpDone === false && tpOrderId === null && gain >= tpPct) {
       const sellQ = (qty * TP_FRAC_NUM) / 100n;
       if (sellQ > 0n) {
         const first = sellQ > 1n ? sellQ / 2n : sellQ;
         const gvRaw = (first * bar.c) / BigInt(QTY_SCALE_DIV);
-        orders.push({ side: 'sell', client_id: clientId(), symbol: SYMBOL, qty: first.toString(), max_slippage_bps: slipFor(gvRaw, depthUsd) });
-        pending = sellQ - first > 0n ? { kind: 'sell', remaining: sellQ - first } : null;
+        const id = clientId();
+        tpOrderId = id;
+        orders.push({ side: 'sell', client_id: id, symbol: SYMBOL, qty: first.toString(), max_slippage_bps: slipFor(gvRaw, depthUsd) });
+        pending = sellQ - first > 0n ? { kind: 'sell', remaining: sellQ - first, id } : null;
         return orders;
       }
     }
@@ -231,14 +250,15 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
       let dipThr = clip(K_DIP * sig * Math.sqrt(W_HIGH), DIP_FLOOR, DIP_CAP);
       if (entries >= 1) dipThr = Math.min(dipThr * REENTRY_MULT, REENTRY_CAP);
       const conf = n >= 2 ? c > closes[n - 2] : true;
-      if (dip >= dipThr && conf && entries < MAX_ENTRIES) {
-        entries++;
+      if (dip >= dipThr && conf && entries < MAX_ENTRIES && entryOrderId === null) {
         const notional = (cash * TRANCHE0_NUM) / 100n;
         const k = twapK(Number(notional) / 1e6, depthUsd);
         const sliceN = notional / BigInt(k);
         if (sliceN >= MIN_SLICE) {
-          orders.push({ side: 'buy', client_id: clientId(), symbol: SYMBOL, notional_quote_units: sliceN.toString(), max_slippage_bps: slipFor(sliceN, depthUsd) });
-          pending = notional - sliceN > 0n ? { kind: 'buy', remaining: notional - sliceN } : null;
+          const id = clientId();
+          entryOrderId = id;
+          orders.push({ side: 'buy', client_id: id, symbol: SYMBOL, notional_quote_units: sliceN.toString(), max_slippage_bps: slipFor(sliceN, depthUsd) });
+          pending = notional - sliceN > 0n ? { kind: 'buy', remaining: notional - sliceN, id } : null;
           return orders;
         }
       }
@@ -279,17 +299,39 @@ async function main(): Promise<void> {
     const batch = msg as unknown as {
       seq: number;
       bars: Array<{ symbol: string; o: string; h: string; l: string; c: string; c_depth: string[] }>;
-      fills: Array<{ side: string; status: string; price: string; qty: string }>;
+      fills: Array<{ client_id: string; side: string; status: string; reason: string | null; price: string; qty: string }>;
       account: { cash_quote_units: string; positions: Array<{ symbol: string; qty: string }> };
     };
     const cash = BigInt(batch.account.cash_quote_units);
     const pos = batch.account.positions.find((p) => p.symbol === SYMBOL);
     const qty = pos === undefined ? 0n : BigInt(pos.qty);
     // fold this batch's fills into entry tracking (every filled order counts
-    // toward the guardrail's "has traded" check; only buys set the entry price)
+    // toward the guardrail's "has traded" check; only buys set the entry price).
+    // State changes (entry count, tranche, TP) confirm ONLY on a fill: a
+    // rejected order must not burn an entry or a take-profit. A rejected
+    // pending slice drops the pending TWAP so the signal is re-evaluated.
     for (const f of batch.fills) {
+      if (f.status === 'rejected') {
+        if (pending !== null && f.client_id === pending.id) pending = null;
+        if (f.client_id === entryOrderId) entryOrderId = null;
+        if (f.client_id === tranche2OrderId) tranche2OrderId = null;
+        if (f.client_id === tpOrderId) tpOrderId = null;
+        continue;
+      }
       if (f.status !== 'filled') continue;
       fills++;
+      if (f.client_id === entryOrderId) {
+        entries++;
+        entryOrderId = null;
+      }
+      if (f.client_id === tranche2OrderId) {
+        tranche2Done = true;
+        tranche2OrderId = null;
+      }
+      if (f.client_id === tpOrderId) {
+        tpDone = true;
+        tpOrderId = null;
+      }
       if (f.side !== 'buy') continue;
       const fp = Number(BigInt(f.price)) / PRICE_SCALE;
       const fq = BigInt(f.qty);
@@ -304,6 +346,8 @@ async function main(): Promise<void> {
       peak = null;
       tpDone = false;
       tranche2Done = false;
+      tpOrderId = null;
+      tranche2OrderId = null;
     } else if (peak === null) {
       peak = Number(BigInt(batch.bars.find((b) => b.symbol === SYMBOL)?.c ?? '0')) / PRICE_SCALE;
     }
@@ -317,7 +361,6 @@ async function main(): Promise<void> {
     const bar = { o: BigInt(barRow.o), c: BigInt(barRow.c), cDepth: BigInt(barRow.c_depth[0]) };
     const closeUsd = Number(bar.c) / PRICE_SCALE;
     closes.push(closeUsd);
-    if (warmingUp === false) scoredBars++;
     // EMA75 over all closes (warmup bars seed it)
     const k = 2 / (EMA_SLOW + 1);
     ema = closes.length === 1 ? closeUsd : ema + k * (closeUsd - ema);
@@ -327,7 +370,7 @@ async function main(): Promise<void> {
     }
     if (qty > 0n && peak !== null && closeUsd > peak) peak = closeUsd;
     let orders: OrderOut[] = [];
-    if (warmingUp === false) orders = decide(bar, cash, qty);
+    if (warmingUp === false) orders = decide(bar, cash, qty, batch.seq);
     if (orders.length > 16) {
       process.stderr.write('too many orders\n');
       process.exit(1);
