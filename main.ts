@@ -4,14 +4,19 @@
 // Strategy (swept on the frozen dev window + 9 stress windows, local mirror sim):
 //   - regime: close > EMA75 with rising slope over 30 bars; no entries otherwise
 //   - entry: pullback from the 30-bar high >= clip(1.2 * sigma60 * sqrt(30), 0.30%, 1.40%)
-//     with a 1-bar green confirmation; first tranche 33% of cash, rest only once the
+//     with a 1-bar green confirmation; first tranche 50% of cash, rest only once the
 //     position is +0.8% (confirmation tranche), so a false dawn costs a third
 //   - execution: TWAP — first slice total/K by pool depth (3 bps impact target), rest
 //     on the next bar; tight max_slippage (expected impact + 2 + 5 bps) on patient
 //     orders, loose (500 bps) on exits, so adverse gaps are rejected, not chased
 //   - exits: partial take-profit 67% at clip(3.5 * sigma60 * sqrt(240), 1.2%, 5.0%);
-//     vol-scaled trailing stop that tightens to 1.0% once the peak gain passes +3%;
-//     disaster stop -1.5% below entry; regime exit only on a strong downtrend
+//     vol-scaled trailing stop that tightens once the peak gain passes +3%,
+//     to clip(1.5 * sigma60 * sqrt(240), 1.0%, 2.2%) (v3: stays loose in
+//     high-vol bull runs instead of a fixed 1.0%); disaster stop -1.5% below
+//     entry; regime exit only on a strong downtrend
+//   - v3: flat entries only while close is above EMA180 (macro chop filter);
+//     a disaster stop or regime exit cancels a pending buy TWAP and sells
+//     the whole position instead of sending the next slice (preempt_stop)
 //   - at most 2 entries per window; a re-entry needs a 1.5x deeper dip
 //   - end-of-window unwind in the last 4 scored bars; guardrail fallback buys $2
 //     from bar 1430 (retrying to 1437) and sells it the next bar if nothing
@@ -41,8 +46,9 @@ const TP_FRAC_NUM = 67n;
 const TP_FLOOR = 0.012;
 const TP_CAP = 0.05;
 const K_TRAIL_WIDE = 2.5;
-const TRAIL_TIGHT = 0.01;
+const K_TRAIL_TIGHT = 1.5; // v3: vol-scaled tight trail, clip(1.5*sig*sqrt(240), 1.0%, 2.2%)
 const TRAIL_ARM = 0.03;
+const EMA_MACRO = 180; // v3: flat entries only while close is above EMA180
 const KMAX_TWAP = 4;
 const TARGET_IMPACT_BPS = 3;
 const SLIP_PAD_BPS = 5;
@@ -64,6 +70,7 @@ function clip(x: number, lo: number, hi: number): number {
 
 const closes: number[] = []; // USD closes, scored bars only (warmup bars seed it too)
 let ema = 0;
+let emaMacro = 0; // v3: EMA180, seeded in main() next to ema (warmup bars included)
 const emaHist: number[] = [];
 let entryAvg: number | null = null; // USD, volume-weighted fill price
 let entryQty = 0n;
@@ -128,6 +135,28 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
   const c = Number(bar.c) / PRICE_SCALE;
   const depthUsd = Number(bar.cDepth) / 1e6;
 
+  // regime first (v3): slope / uptrend / gain are needed by preempt_stop,
+  // which must run before any pending TWAP slice is sent
+  let slope = 0;
+  if (emaHist.length > SLOPE_WIN) slope = (emaHist[emaHist.length - 1] - emaHist[emaHist.length - 1 - SLOPE_WIN]) / emaHist[emaHist.length - 1 - SLOPE_WIN];
+  const uptrend = c > ema && slope > 0;
+  const gain = qty > 0n && entryAvg !== null ? c / entryAvg - 1 : 0;
+
+  // v3 preempt_stop: a disaster stop or regime exit cancels a pending buy
+  // TWAP and sells the whole position instead of sending the next slice
+  if (pending !== null && pending.kind === 'buy' && qty > 0n && entryAvg !== null) {
+    const stopHit = gain <= -STOP_PCT;
+    const regimeHit = !uptrend && c < ema * 0.995 && slope < -0.005;
+    if (stopHit || regimeHit) {
+      pending = null;
+      entryOrderId = null;
+      tranche2OrderId = null;
+      coolUntil = i + (stopHit ? STOP_COOLDOWN : COOLDOWN);
+      orders.push({ side: 'sell', client_id: clientId(), symbol: SYMBOL, qty: qty.toString(), max_slippage_bps: 500 });
+      return orders;
+    }
+  }
+
   // pending TWAP slice first (committed): one slice per bar, rest next bar
   if (pending !== null) {
     if (pending.kind === 'buy' && cash > 0n) {
@@ -183,14 +212,11 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
   const n = closes.length;
   if (n < EMA_SLOW + 5 || i >= 1435) return orders;
 
-  // regime: price above EMA75 and EMA75 rising over 30 bars
-  let slope = 0;
-  if (emaHist.length > SLOPE_WIN) slope = (emaHist[emaHist.length - 1] - emaHist[emaHist.length - 1 - SLOPE_WIN]) / emaHist[emaHist.length - 1 - SLOPE_WIN];
-  const uptrend = c > ema && slope > 0;
+  // regime: price above EMA75 and EMA75 rising over 30 bars (slope/uptrend
+  // already computed at the top of decide() for preempt_stop)
   const sig = sigma60();
 
   if (qty > 0n && entryAvg !== null) {
-    const gain = c / entryAvg - 1;
     // confirmation tranche: add the rest once the first tranche proves itself
     if (tranche2Done === false && tranche2OrderId === null && gain >= TRANCHE_GAIN && cash >= MIN_SLICE && uptrend) {
       const notional = cash;
@@ -218,10 +244,10 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
         return orders;
       }
     }
-    // trailing stop (tightens once the peak gain passes +3%)
+    // trailing stop (tightens once the peak gain passes +3%; v3: vol-scaled)
     let trailPct = clip(K_TRAIL_WIDE * sig * Math.sqrt(240), 0.008, 0.03);
     const peakGain = peak !== null ? peak / entryAvg - 1 : 0;
-    if (peakGain >= TRAIL_ARM) trailPct = TRAIL_TIGHT;
+    if (peakGain >= TRAIL_ARM) trailPct = clip(K_TRAIL_TIGHT * sig * Math.sqrt(240), 0.010, 0.022);
     if (peak !== null && c <= peak * (1 - trailPct)) {
       coolUntil = i + COOLDOWN;
       orders.push({ side: 'sell', client_id: clientId(), symbol: SYMBOL, qty: qty.toString(), max_slippage_bps: 500 });
@@ -241,9 +267,10 @@ function decide(bar: { o: bigint; c: bigint; cDepth: bigint } | null, cash: bigi
     }
   }
 
-  // entries: flat, in an uptrend, on a vol-scaled dip with a green confirmation
+  // entries: flat, in an uptrend, above the macro EMA180 (v3), on a
+  // vol-scaled dip with a green confirmation
   if (qty === 0n && i < 1430 && i >= coolUntil && pending === null) {
-    if (uptrend) {
+    if (uptrend && c > emaMacro) {
       let hi = 0;
       for (let j = Math.max(0, n - W_HIGH); j < n; j++) if (closes[j] > hi) hi = closes[j];
       const dip = (hi - c) / hi;
@@ -364,6 +391,9 @@ async function main(): Promise<void> {
     // EMA75 over all closes (warmup bars seed it)
     const k = 2 / (EMA_SLOW + 1);
     ema = closes.length === 1 ? closeUsd : ema + k * (closeUsd - ema);
+    // v3: EMA180 seeded the same way, in the same place
+    const kMacro = 2 / (EMA_MACRO + 1);
+    emaMacro = closes.length === 1 ? closeUsd : emaMacro + kMacro * (closeUsd - emaMacro);
     if (closes.length > SLOPE_WIN) {
       emaHist.push(ema);
       if (emaHist.length > SLOPE_WIN + 1) emaHist.shift();
